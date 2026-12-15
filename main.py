@@ -1,3 +1,4 @@
+import asyncio
 import math, random
 import sys
 import pygame
@@ -47,14 +48,13 @@ pygame.display.set_icon(PLAYER_IMG)
 
 # Load Font
 GAME_FONT = pygame.font.Font(("8BitMadness.ttf"), 42)
-GAMEOVER_FONT = pygame.font.SysFont('8BitMadness.ttf', 90)
 
 # Load Sounds
 BG_SOUND = mixer.music.load('sounds/game_song.ogg')
 PAUSE_SOUND = mixer.Sound('sounds/pause.ogg')
 SPAWN_SOUND = mixer.Sound('sounds/SpawnSound.ogg')
 BULLET_SOUND = mixer.Sound('sounds/bullet.ogg')
-GAMEOVER_SOUND = mixer.Sound('sounds/GameOver.wav')
+GAMEOVER_SOUND = mixer.Sound('sounds/GameOver.ogg')
 GAMEWIN_SOUND = mixer.Sound('sounds/game_win.ogg')
 SPECIALFIRE_SOUND = mixer.Sound('sounds/specialfire.ogg')
 HEALTHBONUS_SOUND = mixer.Sound('sounds/healthbonus.ogg')
@@ -93,7 +93,7 @@ class Bullet:
     def draw(self, window):
         window.blit(self.img, (self.x, self.y))
         # Bullet animation
-        for event in pygame.event.get():
+        for event in pygame.event.get(USEREVENT + 1):
             if event.type == USEREVENT + 1:
                 self.img = pygame.transform.flip(self.img, 1, 0)
 
@@ -201,7 +201,8 @@ class Player(Character):
 
     def specialfire_bar(self, window):
         pygame.draw.rect(window, (0, 0, 0), (20, 70, 15, 100))
-        pygame.draw.rect(window, (245, 239, 66), (20, 170, 15, -(100 * (self.firebonus/self.firebonus_max))))
+        fill = 100 * (self.firebonus/self.firebonus_max)
+        pygame.draw.rect(window, (245, 239, 66), (20, 170 - fill, 15, fill))
         window.blit(FLAMEBONUS_IMG, (20, 175))
 
     def specialfire_draw(self, window):
@@ -250,7 +251,7 @@ class HealthBonus():
             self.bonus_img = HEALTHBONUS_IMG[0]
             self.health = 20
 
-def game():
+async def game():
     # Background Music
     mixer.music.play(-1)
     mixer.music.set_volume(0.2)
@@ -273,11 +274,12 @@ def game():
     hbonus_vel = 4
     spawn_maxheight = -2000
 
-    # timer of 1/10 of second for sprite animation
-    pygame.time.set_timer(USEREVENT + 1, 100)
+    # ponytail: set_timer is not implemented in the browser build, so the loop counts steps instead
+    ticks = 0
+    specialfire_end = 0
 
     # REDRAW WINDOW
-    def redraw_window():
+    async def redraw_window():
         # Draw background
         SCREEN.blit(BACKGROUND_IMG, (0, 0))
 
@@ -295,7 +297,7 @@ def game():
 
         if wave_value == 31:
             mixer.music.stop()
-            game_win()
+            await game_win()
 
         # Draw specialfire bonus if on
         if player.firebonus >= player.firebonus_max:
@@ -321,12 +323,12 @@ def game():
 
         if gameover:
             mixer.music.stop()
-            game_over()
+            await game_over()
 
         # Display changes
         pygame.display.update()
 
-    def pause():
+    async def pause():
         """
         pauses the game
         """
@@ -347,11 +349,19 @@ def game():
             SCREEN.blit(GAME_FONT.render("Press P to continue", True, (0, 0, 0)), (250, 300))
             pygame.display.update()
             clock.tick(5)
+            await asyncio.sleep(0)
 
     # GAME LOOP
+    lag = 0
     while running:
-        clock.tick(FPS)
-        redraw_window()
+        # ponytail: logic stays at FPS steps/s, draw + yield only when caught up,
+        # so a 60 Hz browser plays at desktop speed. Cap is 100 ms of catch-up.
+        if lag < 1000 / FPS:
+            lag += min(clock.tick(FPS), 100)
+            await redraw_window()
+            await asyncio.sleep(0)
+            continue
+        lag -= 1000 / FPS
 
         if player.health <= 0:
             gameover = True
@@ -370,13 +380,9 @@ def game():
                 if player.firebonus >= player.firebonus_max:
                     if event.key == K_LCTRL:
                         player.specialfire_state = True
-                        pygame.time.set_timer(USEREVENT, 5000)
+                        specialfire_end = ticks + 5 * FPS
                         SPECIALFIRE_SOUND.play()
                         player.firebonus = 0
-
-            # Deactivates fire bonus after some time
-            if event.type == USEREVENT:
-                player.specialfire_state = False
 
             # Sprite animation for fire bonus
             if event.type == USEREVENT +1:
@@ -397,7 +403,7 @@ def game():
             if player.specialfire_state:
                 player.specialfire_x += player_vel
         if keys[pygame.K_p]:
-            pause()
+            await pause()
 
         # Spawn enemies after all others have been eliminated
         if len(enemies) == 0:
@@ -456,7 +462,15 @@ def game():
 
         player.move_bullets(bullet_vel, enemies)
 
-def game_over():
+        ticks += 1
+        # 1/10 of second tick for sprite animation
+        if ticks % (FPS // 10) == 0:
+            pygame.event.post(pygame.event.Event(USEREVENT + 1))
+        # Deactivates fire bonus after 5 seconds
+        if ticks == specialfire_end:
+            player.specialfire_state = False
+
+async def game_over():
     GAMEOVER_SOUND.play()
     while True:
         mx, my = pygame.mouse.get_pos()
@@ -486,17 +500,18 @@ def game_over():
             SCREEN.blit(PLAYAGAIN_IMG[1],(WIDTH / 2 - PLAYAGAIN_IMG[1].get_width() / 2, HEIGHT / 2 - PLAYAGAIN_IMG[1].get_height() / 2 + 16))
             if click:
                 GAMEOVER_SOUND.stop()
-                game()
+                await game()
         if mainmenu_button.collidepoint((mx, my)):
             SCREEN.blit(MAINMENU_IMG[1], (WIDTH / 2 - MAINMENU_IMG[1].get_width() / 2, HEIGHT / 2 + 64))
             if click:
                 GAMEOVER_SOUND.stop()
-                main_menu()
+                await main_menu()
 
         clock.tick(60)
         pygame.display.update()
+        await asyncio.sleep(0)
 
-def main_menu():
+async def main_menu():
     while True:
         mx, my = pygame.mouse.get_pos()
         click = False
@@ -524,16 +539,17 @@ def main_menu():
         if start_button.collidepoint((mx, my)):
             SCREEN.blit(START_IMG[1], (WIDTH / 2 - START_IMG[1].get_width() / 2, HEIGHT / 2 - START_IMG[1].get_height() / 2))
             if click:
-                game()
+                await game()
         if about_button.collidepoint((mx, my)):
             SCREEN.blit(ABOUT_IMG[1], (WIDTH / 2 - ABOUT_IMG[1].get_width() / 2, HEIGHT / 2 + 48))
             if click:
-                about()
+                await about()
 
         clock.tick(60)
         pygame.display.update()
+        await asyncio.sleep(0)
 
-def game_win():
+async def game_win():
     GAMEWIN_SOUND.play()
     while True:
         mx, my = pygame.mouse.get_pos()
@@ -563,17 +579,18 @@ def game_win():
             SCREEN.blit(PLAYAGAIN_IMG[1],(WIDTH / 2 - PLAYAGAIN_IMG[1].get_width() / 2, HEIGHT / 2 - PLAYAGAIN_IMG[1].get_height() / 2 + 16))
             if click:
                 GAMEWIN_SOUND.stop()
-                game()
+                await game()
         if mainmenu_button.collidepoint((mx, my)):
             SCREEN.blit(MAINMENU_IMG[1], (WIDTH / 2 - MAINMENU_IMG[1].get_width() / 2, HEIGHT / 2 + 64))
             if click:
                 GAMEWIN_SOUND.stop()
-                main_menu()
+                await main_menu()
 
         clock.tick(60)
         pygame.display.update()
+        await asyncio.sleep(0)
 
-def about():
+async def about():
     while True:
         mx, my = pygame.mouse.get_pos()
         click = False
@@ -599,9 +616,10 @@ def about():
         if mainmenu_button.collidepoint((mx, my)):
             SCREEN.blit(MAINMENU_IMG[1], (WIDTH / 2 - MAINMENU_IMG[1].get_width() / 2, HEIGHT - 100))
             if click:
-                main_menu()
+                await main_menu()
 
         clock.tick(60)
         pygame.display.update()
+        await asyncio.sleep(0)
 
-main_menu()
+asyncio.run(main_menu())
